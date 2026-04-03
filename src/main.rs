@@ -15,6 +15,7 @@ fn main() {
                 }
                 Err(e) => {
                     println!("error: {}", e);
+                    break;
                 }
             }
         }
