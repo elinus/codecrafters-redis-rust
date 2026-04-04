@@ -27,7 +27,7 @@ fn handle_connection(stream: TcpStream) {
         if bytes_read == 0 {
             break;
         }
-        if line.to_lowercase().contains("pong") {
+        if line.to_lowercase().contains("ping") {
             writer.write_all(b"+PONG\r\n").unwrap();
             writer.flush().unwrap();
         }
