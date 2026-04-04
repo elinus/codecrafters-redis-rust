@@ -6,26 +6,28 @@ fn main() {
     println!("Logs from your program will appear here!");
 
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
-    loop {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => handle_connection(stream),
-                Err(e) => {
-                    println!("error: {}", e);
-                    break;
-                }
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => handle_connection(stream),
+            Err(e) => {
+                println!("error: {}", e);
+                break;
             }
         }
     }
 }
 
-fn handle_connection(mut stream: TcpStream) {
-    let buf_reader = BufReader::new(&stream);
-    let http_request: Vec<_> = buf_reader
-        .split(b'\n')
-        .collect();
-
-    for _ in http_request {
-        stream.write_all(b"+PONG\r\n").unwrap();
+fn handle_connection(stream: TcpStream) {
+    let mut reader = BufReader::new(&stream);
+    let mut writer = reader.get_mut().try_clone().unwrap();
+    loop {
+        let mut line = String::new();
+        let bytes_read = reader.read_line(&mut line).unwrap();
+        if bytes_read == 0 {
+            break;
+        }
+        writer.write_all(b"+PONG\r\n").unwrap();
+        writer.flush().unwrap();
     }
 }
