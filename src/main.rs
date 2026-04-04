@@ -29,8 +29,7 @@ fn handle_connection(stream: TcpStream) {
         }
         if line.to_lowercase().contains("pong") {
             writer.write_all(b"+PONG\r\n").unwrap();
+            writer.flush().unwrap();
         }
-
-    writer.flush().unwrap();
     }
 }
