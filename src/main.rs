@@ -10,19 +10,53 @@ use std::{
     fmt::format,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    time::{Duration, SystemTime}
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+
+const ADDR: &str = "127.0.0.1:6379";
+const THREAD_COUNT: usize = 4;
+
+type Store = Arc<Mutex<HashMap<String, Entry>>>;
+
+#[derive(Debug, Clone)]
+struct Entry {
+    value: String,
+    expires_at: Option<Instant>,
+}
+
+impl Entry {
+    fn new(value: String) -> Self {
+        Self {
+            value,
+            expires_at: None,
+        }
+    }
+
+    fn with_expiry(value: String, expires_at: Instant) -> Self {
+        Self {
+            value,
+            expires_at: Some(expires_at),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expires_at.map_or(false, |t| Instant::now() > t)
+    }
+}
 
 fn main() {
     println!("Logs from your program will appear here!");
 
-    let listener = TcpListener::bind("127.0.0.1:6379").expect("Could not bind");
+    let listener = TcpListener::bind(ADDR).expect("Could not bind");
 
-    let pool = ThreadPool::new(4);
+    let pool = ThreadPool::new(THREAD_COUNT);
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
 
     for stream in listener.incoming() {
-        pool.execute(|| match stream {
-            Ok(stream) => handle_connection(stream),
+        let store = Arc::clone(&store);
+        pool.execute(move || match stream {
+            Ok(stream) => handle_connection(stream, store),
             Err(e) => {
                 println!("error: {}", e);
             }
@@ -30,143 +64,106 @@ fn main() {
     }
 }
 
-fn handle_connection(stream: TcpStream) {
+fn handle_connection(stream: TcpStream, store: Store) {
     let mut reader = BufReader::new(&stream);
-    let mut writer = reader
-        .get_mut()
-        .try_clone()
-        .expect("Could not clone stream");
+    let mut writer = stream.try_clone().expect("Could not clone stream");
 
-    let mut resp_cmd = RespCommand {
-        argc: 0,
-        commands_size: vec![],
-        commands: vec![],
-        cmd_store: HashMap::new(),
-    };
+    let mut args: Vec<String> = Vec::new();
+    let mut expected_argc = 0usize;
 
     loop {
         let mut line = String::new();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .expect("Failed to read from client");
-
-        if bytes_read == 0 {
-            break;
+        match reader.read_line(&mut line) {
+            Ok(0) => break,                          // client disconnected
+            Ok(_) => {}
+            Err(e) => { eprintln!("Read error: {e}"); break; }
         }
 
-        line = line.trim_end().to_string();
+        let line = line.trim_end();
 
-        if line.starts_with("*") {
-            resp_cmd.argc = line[1..].parse().expect("Could not parse number");
-        } else if line.starts_with("$") {
-            resp_cmd
-                .commands_size
-                .push(line[1..].parse().unwrap_or_default());
+        if let Some(rest) = line.strip_prefix('*') {
+            // Array header: *<count>
+            expected_argc = rest.parse().unwrap_or(0);
+            args.clear();
+        } else if line.starts_with('$') {
+            // Bulk-string length prefix — the value follows on the next line,
+            // so we just skip this line and read the value below.
         } else {
-            resp_cmd.commands.push(line);
-            if resp_cmd.commands.len() == resp_cmd.argc {
-                handle_command(&mut resp_cmd, &mut writer);
-                resp_cmd.reset()
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct RespCommand {
-    argc: usize,
-    commands_size: Vec<u32>,
-    commands: Vec<String>,
-    cmd_store: HashMap<String, (String, Option<ExpiryType>)>,
-}
-
-impl RespCommand {
-    fn reset(&mut self) {
-        self.argc = 0;
-        self.commands_size.clear();
-        self.commands.clear();
-        // self.cmd_store.clear();
-    }
-}
-
-#[derive(Debug)]
-enum ExpiryType {
-    EX(SystemTime, u64),
-    PX(SystemTime, u128),
-}
-
-fn handle_command(resp_cmd: &mut RespCommand, stream_writer: &mut TcpStream) {
-    if resp_cmd.commands.is_empty() {
-        return;
-    }
-
-    let command = &resp_cmd.commands[0].to_lowercase();
-
-    if command.contains("ping") {
-        stream_writer
-            .write_all(b"+PONG\r\n")
-            .expect("Failed to write to client");
-    } else if command.contains("echo") {
-        for elem in &resp_cmd.commands[1..] {
-            let output = format!("${}\r\n{}\r\n", elem.len(), elem);
-            stream_writer
-                .write_all(output.as_bytes())
-                .expect("Failed to write to client");
-        }
-    } else if command.contains("set") {
-        let key = resp_cmd.commands[1].to_lowercase();
-        let value = resp_cmd.commands[2].clone();
-
-        if resp_cmd.argc == 3 {
-            resp_cmd.cmd_store.insert(key, (value, None));
-        } else if resp_cmd.argc == 5 {
-            let duration_type = resp_cmd.commands[3].to_lowercase();
-            if duration_type == "ex" {
-                let time_val = resp_cmd.commands[4].clone().parse().unwrap();
-                resp_cmd
-                    .cmd_store
-                    .insert(key, (value, Some(ExpiryType::EX(SystemTime::now(), time_val))));
-            } else if duration_type == "px" {
-                let time_val = resp_cmd.commands[4].clone().parse().unwrap();
-                resp_cmd
-                    .cmd_store
-                    .insert(key, (value, Some(ExpiryType::PX(SystemTime::now(), time_val))));
-            }
-        }
-        stream_writer.write_all(b"+OK\r\n").unwrap();
-    } else if command.contains("get") {
-        let key = resp_cmd.commands[1].to_lowercase();
-        if let Some(val) = resp_cmd.cmd_store.get(&key) {
-            if let Some(expiry_val) = val.1.as_ref() {
-                match expiry_val {
-                    ExpiryType::EX(time_type, time_val) => {
-                        let time_ = time_val.clone();
-                        if time_type.elapsed().unwrap().as_secs() > time_ {
-                            stream_writer.write_all(b"$-1\r\n").unwrap();
-                            return;
-                        } else {
-                            let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
-                            stream_writer.write_all(output.as_bytes()).unwrap();
-                        }
-                    },
-                    ExpiryType::PX(time_type, time_val) => {
-                        let time_ = time_val.clone();
-                        if time_type.elapsed().unwrap().as_millis() > time_ {
-                            stream_writer.write_all(b"$-1\r\n").unwrap();
-                            return;
-                        } else {
-                            let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
-                            stream_writer.write_all(output.as_bytes()).unwrap();
-                        }
-                    },
+            args.push(line.to_string());
+            if args.len() == expected_argc {
+                if let Err(e) = handle_command(&args, &store, &mut writer) {
+                    eprintln!("Command error: {e}");
                 }
-            } else {
-                let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
-                stream_writer.write_all(output.as_bytes()).unwrap();
+                args.clear();
+                expected_argc = 0;
             }
-
-        } else {
-            stream_writer.write_all(b"$-1\r\n").unwrap();
         }
     }
 }
+
+fn handle_command(
+    args: &[String],
+    store: &Store,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let command = match args.first() {
+        Some(cmd) => cmd.to_lowercase(),
+        None => return Ok(()),
+    };
+
+    match command.as_str() {
+        "ping" => writer.write_all(b"+PONG\r\n")?,
+        "echo" => {
+            for arg in &args[1..] {
+                write!(writer, "${}\r\n{}\r\n", arg.len(), arg)?;
+            }
+        }
+        "set" => handle_set(args, store, writer)?,
+        "get" => handle_get(args, store, writer)?,
+        _     => writer.write_all(b"-ERR unknown command\r\n")?,
+    }
+
+    Ok(())
+}
+
+fn handle_set(args: &[String], store: &Store, writer: &mut TcpStream) -> std::io::Result<()> {
+    if args.len() < 3 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'set'\r\n");
+    }
+
+    let key = args[1].to_lowercase();
+    let value = args[2].clone();
+
+    let entry = if args.len() >= 5 {
+        let flag = args[3].to_lowercase();
+        let time_val: u64 = args[4].parse().unwrap_or(0);
+
+        let duration = match flag.as_str() {
+            "ex" => Duration::from_secs(time_val),
+            "px" => Duration::from_millis(time_val),
+            _ => return writer.write_all(b"-ERR syntax error\r\n"),
+        };
+
+        Entry::with_expiry(value, Instant::now() + duration)
+    } else {
+        Entry::new(value)
+    };
+
+    store.lock().unwrap().insert(key, entry);
+    writer.write_all(b"+OK\r\n")
+}
+
+fn handle_get(args: &[String], store: &Store, writer: &mut TcpStream) -> std::io::Result<()> {
+    if args.len() < 2 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'get'\r\n");
+    }
+
+    let key = args[1].to_lowercase();
+    let store = store.lock().unwrap();
+
+    match store.get(&key).filter(|e| !e.is_expired()) {
+        Some(entry) => write!(writer, "${}\r\n{}\r\n", entry.value.len(), entry.value),
+        None => writer.write_all(b"$-1\r\n"),
+    }
+}
+
