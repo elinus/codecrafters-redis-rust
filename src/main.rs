@@ -4,11 +4,13 @@ mod thread_pool;
 mod worker;
 
 use crate::thread_pool::ThreadPool;
-use std::collections::HashMap;
-use std::fmt::format;
+
 use std::{
+    collections::HashMap,
+    fmt::format,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    time::{Duration, SystemTime}
 };
 
 fn main() {
@@ -75,7 +77,7 @@ struct RespCommand {
     argc: usize,
     commands_size: Vec<u32>,
     commands: Vec<String>,
-    cmd_store: HashMap<String, String>,
+    cmd_store: HashMap<String, (String, Option<ExpiryType>)>,
 }
 
 impl RespCommand {
@@ -87,11 +89,19 @@ impl RespCommand {
     }
 }
 
+#[derive(Debug)]
+enum ExpiryType {
+    EX(SystemTime, u64),
+    PX(SystemTime, u128),
+}
+
 fn handle_command(resp_cmd: &mut RespCommand, stream_writer: &mut TcpStream) {
     if resp_cmd.commands.is_empty() {
         return;
     }
+
     let command = &resp_cmd.commands[0].to_lowercase();
+
     if command.contains("ping") {
         stream_writer
             .write_all(b"+PONG\r\n")
@@ -107,15 +117,54 @@ fn handle_command(resp_cmd: &mut RespCommand, stream_writer: &mut TcpStream) {
         let key = resp_cmd.commands[1].to_lowercase();
         let value = resp_cmd.commands[2].clone();
 
-        resp_cmd.cmd_store.insert(key, value);
-
+        if resp_cmd.argc == 3 {
+            resp_cmd.cmd_store.insert(key, (value, None));
+        } else if resp_cmd.argc == 5 {
+            let duration_type = resp_cmd.commands[3].to_lowercase();
+            if duration_type == "ex" {
+                let time_val = resp_cmd.commands[4].clone().parse().unwrap();
+                resp_cmd
+                    .cmd_store
+                    .insert(key, (value, Some(ExpiryType::EX(SystemTime::now(), time_val))));
+            } else if duration_type == "px" {
+                let time_val = resp_cmd.commands[4].clone().parse().unwrap();
+                resp_cmd
+                    .cmd_store
+                    .insert(key, (value, Some(ExpiryType::PX(SystemTime::now(), time_val))));
+            }
+        }
         stream_writer.write_all(b"+OK\r\n").unwrap();
     } else if command.contains("get") {
         let key = resp_cmd.commands[1].to_lowercase();
-
         if let Some(val) = resp_cmd.cmd_store.get(&key) {
-            let output = format!("${}\r\n{}\r\n", val.len(), val);
-            stream_writer.write_all(output.as_bytes()).unwrap();
+            if let Some(expiry_val) = val.1.as_ref() {
+                match expiry_val {
+                    ExpiryType::EX(time_type, time_val) => {
+                        let time_ = time_val.clone();
+                        if time_type.elapsed().unwrap().as_secs() > time_ {
+                            stream_writer.write_all(b"$-1\r\n").unwrap();
+                            return;
+                        } else {
+                            let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
+                            stream_writer.write_all(output.as_bytes()).unwrap();
+                        }
+                    },
+                    ExpiryType::PX(time_type, time_val) => {
+                        let time_ = time_val.clone();
+                        if time_type.elapsed().unwrap().as_millis() > time_ {
+                            stream_writer.write_all(b"$-1\r\n").unwrap();
+                            return;
+                        } else {
+                            let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
+                            stream_writer.write_all(output.as_bytes()).unwrap();
+                        }
+                    },
+                }
+            } else {
+                let output = format!("${}\r\n{}\r\n", val.0.len(), val.0);
+                stream_writer.write_all(output.as_bytes()).unwrap();
+            }
+
         } else {
             stream_writer.write_all(b"$-1\r\n").unwrap();
         }
