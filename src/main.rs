@@ -7,7 +7,6 @@ use crate::thread_pool::ThreadPool;
 
 use std::{
     collections::HashMap,
-    fmt::format,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
@@ -18,6 +17,7 @@ const ADDR: &str = "127.0.0.1:6379";
 const THREAD_COUNT: usize = 4;
 
 type Store = Arc<Mutex<HashMap<String, Entry>>>;
+type ListStore = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -52,11 +52,13 @@ fn main() {
 
     let pool = ThreadPool::new(THREAD_COUNT);
     let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let list_store: ListStore = Arc::new(Mutex::new(HashMap::new()));
 
     for stream in listener.incoming() {
         let store = Arc::clone(&store);
+        let list_store = Arc::clone(&list_store);
         pool.execute(move || match stream {
-            Ok(stream) => handle_connection(stream, store),
+            Ok(stream) => handle_connection(stream, store, list_store),
             Err(e) => {
                 println!("error: {}", e);
             }
@@ -64,7 +66,7 @@ fn main() {
     }
 }
 
-fn handle_connection(stream: TcpStream, store: Store) {
+fn handle_connection(stream: TcpStream, store: Store, list_store: ListStore) {
     let mut reader = BufReader::new(&stream);
     let mut writer = stream.try_clone().expect("Could not clone stream");
 
@@ -74,9 +76,12 @@ fn handle_connection(stream: TcpStream, store: Store) {
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) => break,                          // client disconnected
+            Ok(0) => break, // client disconnected
             Ok(_) => {}
-            Err(e) => { eprintln!("Read error: {e}"); break; }
+            Err(e) => {
+                eprintln!("Read error: {e}");
+                break;
+            }
         }
 
         let line = line.trim_end();
@@ -91,7 +96,7 @@ fn handle_connection(stream: TcpStream, store: Store) {
         } else {
             args.push(line.to_string());
             if args.len() == expected_argc {
-                if let Err(e) = handle_command(&args, &store, &mut writer) {
+                if let Err(e) = handle_command(&args, &store, &list_store, &mut writer) {
                     eprintln!("Command error: {e}");
                 }
                 args.clear();
@@ -101,11 +106,7 @@ fn handle_connection(stream: TcpStream, store: Store) {
     }
 }
 
-fn handle_command(
-    args: &[String],
-    store: &Store,
-    writer: &mut TcpStream,
-) -> std::io::Result<()> {
+fn handle_command(args: &[String], store: &Store, list_store: &ListStore, writer: &mut TcpStream) -> std::io::Result<()> {
     let command = match args.first() {
         Some(cmd) => cmd.to_lowercase(),
         None => return Ok(()),
@@ -120,7 +121,8 @@ fn handle_command(
         }
         "set" => handle_set(args, store, writer)?,
         "get" => handle_get(args, store, writer)?,
-        _     => writer.write_all(b"-ERR unknown command\r\n")?,
+        "rpush" => handle_rpush(args, list_store, writer)?,
+        _ => writer.write_all(b"-ERR unknown command\r\n")?,
     }
 
     Ok(())
@@ -167,3 +169,16 @@ fn handle_get(args: &[String], store: &Store, writer: &mut TcpStream) -> std::io
     }
 }
 
+fn handle_rpush(args: &[String], list_store: &ListStore, writer: &mut TcpStream) -> std::io::Result<()> {
+    let list_name = args[1].to_lowercase();
+    let value = args[2].to_lowercase();
+    let mut size_of_list = 0;
+    {
+        let mut lg = list_store.lock().unwrap();
+        lg.entry(list_name.clone()).or_insert_with(Vec::new).push(value);
+        size_of_list = lg.get(&list_name).unwrap().len();
+
+    }
+    write!(writer, "${}\r\n", size_of_list)
+    //:1\r\n
+}
