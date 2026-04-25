@@ -106,7 +106,12 @@ fn handle_connection(stream: TcpStream, store: Store, list_store: ListStore) {
     }
 }
 
-fn handle_command(args: &[String], store: &Store, list_store: &ListStore, writer: &mut TcpStream) -> std::io::Result<()> {
+fn handle_command(
+    args: &[String],
+    store: &Store,
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
     let command = match args.first() {
         Some(cmd) => cmd.to_lowercase(),
         None => return Ok(()),
@@ -169,16 +174,21 @@ fn handle_get(args: &[String], store: &Store, writer: &mut TcpStream) -> std::io
     }
 }
 
-fn handle_rpush(args: &[String], list_store: &ListStore, writer: &mut TcpStream) -> std::io::Result<()> {
-    let list_name = args[1].to_lowercase();
-    let value = args[2].to_lowercase();
-    let mut size_of_list = 0;
-    {
-        let mut lg = list_store.lock().unwrap();
-        lg.entry(list_name.clone()).or_insert_with(Vec::new).push(value);
-        size_of_list = lg.get(&list_name).unwrap().len();
-
+fn handle_rpush(
+    args: &[String],
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if args.len() < 3 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
     }
-    write!(writer, ":{}\r\n", size_of_list)
-    //:1\r\n
+
+    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let values = &args[2..]; // one or more values, preserve case
+
+    let mut store = list_store.lock().unwrap();
+    let list = store.entry(key).or_insert_with(Vec::new);
+    list.extend_from_slice(values);
+
+    write!(writer, ":{}\r\n", list.len())
 }
