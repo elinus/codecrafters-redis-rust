@@ -4,6 +4,7 @@ mod thread_pool;
 mod worker;
 
 use crate::thread_pool::ThreadPool;
+use std::collections::HashMap;
 use std::fmt::format;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -38,6 +39,7 @@ fn handle_connection(stream: TcpStream) {
         argc: 0,
         commands_size: vec![],
         commands: vec![],
+        cmd_store: HashMap::new(),
     };
 
     loop {
@@ -73,6 +75,7 @@ struct RespCommand {
     argc: usize,
     commands_size: Vec<u32>,
     commands: Vec<String>,
+    cmd_store: HashMap<String, String>,
 }
 
 impl RespCommand {
@@ -80,6 +83,7 @@ impl RespCommand {
         self.argc = 0;
         self.commands_size.clear();
         self.commands.clear();
+        // self.cmd_store.clear();
     }
 }
 
@@ -87,16 +91,33 @@ fn handle_command(resp_cmd: &mut RespCommand, stream_writer: &mut TcpStream) {
     if resp_cmd.commands.is_empty() {
         return;
     }
-    if resp_cmd.commands[0].to_lowercase().contains("ping") {
+    let command = &resp_cmd.commands[0].to_lowercase();
+    if command.contains("ping") {
         stream_writer
             .write_all(b"+PONG\r\n")
             .expect("Failed to write to client");
-    } else if resp_cmd.commands[0].to_lowercase().contains("echo") {
+    } else if command.contains("echo") {
         for elem in &resp_cmd.commands[1..] {
             let output = format!("${}\r\n{}\r\n", elem.len(), elem);
             stream_writer
                 .write_all(output.as_bytes())
                 .expect("Failed to write to client");
+        }
+    } else if command.contains("set") {
+        let key = resp_cmd.commands[1].to_lowercase();
+        let value = resp_cmd.commands[2].clone();
+
+        resp_cmd.cmd_store.insert(key, value);
+
+        stream_writer.write_all(b"+OK\r\n").unwrap();
+    } else if command.contains("get") {
+        let key = resp_cmd.commands[1].to_lowercase();
+
+        if let Some(val) = resp_cmd.cmd_store.get(&key) {
+            let output = format!("${}\r\n{}\r\n", val.len(), val);
+            stream_writer.write_all(output.as_bytes()).unwrap();
+        } else {
+            stream_writer.write_all(b"$-1\r\n").unwrap();
         }
     }
 }
