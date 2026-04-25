@@ -127,6 +127,7 @@ fn handle_command(
         "set" => handle_set(args, store, writer)?,
         "get" => handle_get(args, store, writer)?,
         "rpush" => handle_rpush(args, list_store, writer)?,
+        "lrange" => handle_lrange(args, list_store, writer)?,
         _ => writer.write_all(b"-ERR unknown command\r\n")?,
     }
 
@@ -191,4 +192,53 @@ fn handle_rpush(
     list.extend_from_slice(values);
 
     write!(writer, ":{}\r\n", list.len())
+}
+
+fn handle_lrange(
+    args: &[String],
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if args.len() < 4 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'lrange'\r\n");
+    }
+
+    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let store = list_store.lock().unwrap();
+
+    let list = match store.get(&key) {
+        Some(li) => li,
+        None => return writer.write_all(b"*0\r\n"),
+    };
+
+    let len = list.len() as i64;
+
+    // Parse as i64 so negative indices are preserved
+    let start_raw: i64 = args[2].parse().unwrap_or(0);
+    let end_raw: i64 = args[3].parse().unwrap_or(-1);
+
+    // Resolve negatives: -1 → last element, -2 → second-to-last, etc.
+    let start = if start_raw < 0 {
+        (len + start_raw).max(0)
+    } else {
+        start_raw.min(len)
+    };
+    let end = if end_raw < 0 {
+        (len + end_raw).max(-1)
+    } else {
+        end_raw.min(len - 1)
+    };
+
+    if start > end {
+        return writer.write_all(b"*0\r\n");
+    }
+
+    let slice = &list[start as usize..=end as usize];
+
+    write!(writer, "*{}\r\n", slice.len())?;
+    for elem in slice {
+        write!(writer, "${}\r\n{}\r\n", elem.len(), elem)?;
+    }
+
+    Ok(())
 }
