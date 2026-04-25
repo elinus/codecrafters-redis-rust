@@ -179,6 +179,6 @@ fn handle_rpush(args: &[String], list_store: &ListStore, writer: &mut TcpStream)
         size_of_list = lg.get(&list_name).unwrap().len();
 
     }
-    write!(writer, "${}\r\n", size_of_list)
+    write!(writer, ":{}\r\n", size_of_list)
     //:1\r\n
 }
