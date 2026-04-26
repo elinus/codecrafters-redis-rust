@@ -282,7 +282,7 @@ fn handle_llen(
         Some(dq) => dq,
         None => return writer.write_all(b"*0\r\n"),
     };
-    write!(writer, "{}\r\n", queue.len())?;
+    write!(writer, "${}\r\n", queue.len())?;
 
     Ok(())
 }
