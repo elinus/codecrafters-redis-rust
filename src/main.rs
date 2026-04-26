@@ -229,7 +229,7 @@ fn handle_lpop(
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
 
-    if args.len() >= 2 {
+    if args.len() > 2 {
         let to_remove = args[2].parse().unwrap_or(0);
         let mut store = list_store.lock().unwrap();
         let queue = store.entry(key).or_insert_with(VecDeque::new);
