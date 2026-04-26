@@ -130,6 +130,7 @@ fn handle_command(
         "lpush" => handle_lpush(args, list_store, writer)?,
         "lrange" => handle_lrange(args, list_store, writer)?,
         "llen" => handle_llen(args, list_store, writer)?,
+        "lpop" => handle_lpop(args, list_store, writer)?,
         _ => writer.write_all(b"-ERR unknown command\r\n")?,
     }
 
@@ -222,9 +223,9 @@ fn handle_lpop(
     list_store: &ListStore,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
-    // if args.len() < 1 {
-    //     return writer.write_all(b"-ERR wrong number of arguments for 'lpop'\r\n");
-    // }
+    if args.len() < 2 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'lpop'\r\n");
+    }
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
 
