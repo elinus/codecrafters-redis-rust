@@ -222,7 +222,7 @@ fn handle_lpop(
     list_store: &ListStore,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
-    if args.len() < 2 {
+    if args.len() < 1 {
         return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
     }
 
