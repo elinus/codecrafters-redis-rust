@@ -222,9 +222,9 @@ fn handle_lpop(
     list_store: &ListStore,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
-    if args.len() < 1 {
-        return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
-    }
+    // if args.len() < 1 {
+    //     return writer.write_all(b"-ERR wrong number of arguments for 'lpop'\r\n");
+    // }
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
 
