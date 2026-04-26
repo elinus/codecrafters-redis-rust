@@ -271,18 +271,18 @@ fn handle_llen(
     list_store: &ListStore,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
-    if args.len() < 4 {
+    if args.len() < 2 {
         return writer.write_all(b"-ERR wrong number of arguments for 'lrange'\r\n");
     }
 
-    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let key = args[1].to_lowercase();
     let store = list_store.lock().unwrap();
 
     let queue = match store.get(&key) {
         Some(dq) => dq,
         None => return writer.write_all(b"*0\r\n"),
     };
-    write!(writer, "{}\r\n", queue.len())?;
+    write!(writer, "*{}\r\n", queue.len())?;
 
     Ok(())
 }
