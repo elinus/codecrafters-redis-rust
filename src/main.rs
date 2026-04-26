@@ -233,7 +233,7 @@ fn handle_lpop(
     let queue = store.entry(key).or_insert_with(VecDeque::new);
     match queue.pop_front() {
         Some(value) => {
-            write!(writer, "{}\n\r{}\r\n", value.len(), value)
+            write!(writer, "${}\r\n{}\r\n", value.len(), value)
         },
         None => {
             writer.write_all( b"$-1\r\n")
