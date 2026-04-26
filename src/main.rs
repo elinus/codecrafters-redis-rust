@@ -6,7 +6,7 @@ mod worker;
 use crate::thread_pool::ThreadPool;
 
 use std::{
-    collections::{VecDeque, HashMap},
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
@@ -204,7 +204,7 @@ fn handle_lpush(
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
     if args.len() < 3 {
-        return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
+        return writer.write_all(b"-ERR wrong number of arguments for 'lpush'\r\n");
     }
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
@@ -229,14 +229,27 @@ fn handle_lpop(
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
 
-    let mut store = list_store.lock().unwrap();
-    let queue = store.entry(key).or_insert_with(VecDeque::new);
-    match queue.pop_front() {
-        Some(value) => {
-            write!(writer, "${}\r\n{}\r\n", value.len(), value)
-        },
-        None => {
-            writer.write_all( b"$-1\r\n")
+    if args.len() >= 2 {
+        let to_remove = args[2].parse().unwrap_or(0);
+        let mut store = list_store.lock().unwrap();
+        let queue = store.entry(key).or_insert_with(VecDeque::new);
+
+        let mut counter = 0;
+        while !queue.is_empty() && counter < to_remove {
+            if let Some(value) = queue.pop_front() {
+                write!(writer, "${}\r\n{}\r\n", value.len(), value)?;
+            }
+            counter += 1;
+        }
+        Ok(())
+    } else {
+        let mut store = list_store.lock().unwrap();
+        let queue = store.entry(key).or_insert_with(VecDeque::new);
+        match queue.pop_front() {
+            Some(value) => {
+                write!(writer, "${}\r\n{}\r\n", value.len(), value)
+            }
+            None => writer.write_all(b"$-1\r\n"),
         }
     }
 }
@@ -296,7 +309,7 @@ fn handle_llen(
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
     if args.len() < 2 {
-        return writer.write_all(b"-ERR wrong number of arguments for 'lrange'\r\n");
+        return writer.write_all(b"-ERR wrong number of arguments for 'llen'\r\n");
     }
 
     let key = args[1].to_lowercase();
