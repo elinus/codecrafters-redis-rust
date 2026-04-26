@@ -6,7 +6,7 @@ mod worker;
 use crate::thread_pool::ThreadPool;
 
 use std::{
-    collections::HashMap,
+    collections::{VecDeque, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
@@ -17,7 +17,7 @@ const ADDR: &str = "127.0.0.1:6379";
 const THREAD_COUNT: usize = 4;
 
 type Store = Arc<Mutex<HashMap<String, Entry>>>;
-type ListStore = Arc<Mutex<HashMap<String, Vec<String>>>>;
+type ListStore = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -127,6 +127,7 @@ fn handle_command(
         "set" => handle_set(args, store, writer)?,
         "get" => handle_get(args, store, writer)?,
         "rpush" => handle_rpush(args, list_store, writer)?,
+        "lpush" => handle_lpush(args, list_store, writer)?,
         "lrange" => handle_lrange(args, list_store, writer)?,
         _ => writer.write_all(b"-ERR unknown command\r\n")?,
     }
@@ -188,10 +189,31 @@ fn handle_rpush(
     let values = &args[2..]; // one or more values, preserve case
 
     let mut store = list_store.lock().unwrap();
-    let list = store.entry(key).or_insert_with(Vec::new);
-    list.extend_from_slice(values);
+    let queue = store.entry(key).or_insert_with(VecDeque::new);
+    for value in values {
+        queue.push_back(value.clone());
+    }
+    write!(writer, ":{}\r\n", queue.len())
+}
 
-    write!(writer, ":{}\r\n", list.len())
+fn handle_lpush(
+    args: &[String],
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if args.len() < 3 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
+    }
+
+    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let values = &args[2..]; // one or more values, preserve case
+
+    let mut store = list_store.lock().unwrap();
+    let queue = store.entry(key).or_insert_with(VecDeque::new);
+    for value in values {
+        queue.push_front(value.clone());
+    }
+    write!(writer, ":{}\r\n", queue.len())
 }
 
 fn handle_lrange(
@@ -204,14 +226,14 @@ fn handle_lrange(
     }
 
     let key = args[1].to_lowercase(); // keys are case-insensitive
-    let store = list_store.lock().unwrap();
+    let mut store = list_store.lock().unwrap();
 
-    let list = match store.get(&key) {
-        Some(li) => li,
+    let queue = match store.get_mut(&key) {
+        Some(dq) => dq.make_contiguous(),
         None => return writer.write_all(b"*0\r\n"),
     };
 
-    let len = list.len() as i64;
+    let len = queue.len() as i64;
 
     // Parse as i64 so negative indices are preserved
     let start_raw: i64 = args[2].parse().unwrap_or(0);
@@ -233,7 +255,7 @@ fn handle_lrange(
         return writer.write_all(b"*0\r\n");
     }
 
-    let slice = &list[start as usize..=end as usize];
+    let slice = &queue[start as usize..=end as usize];
 
     write!(writer, "*{}\r\n", slice.len())?;
     for elem in slice {
