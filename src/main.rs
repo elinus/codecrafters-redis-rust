@@ -217,6 +217,29 @@ fn handle_lpush(
     write!(writer, ":{}\r\n", queue.len())
 }
 
+fn handle_lpop(
+    args: &[String],
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if args.len() < 3 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'rpush'\r\n");
+    }
+
+    let key = args[1].to_lowercase(); // keys are case-insensitive
+
+    let mut store = list_store.lock().unwrap();
+    let queue = store.entry(key).or_insert_with(VecDeque::new);
+    match queue.pop_front() {
+        Some(value) => {
+            write!(writer, ":{}\r\n", value)
+        },
+        None => {
+            writer.write_all( b"$-1\r\n")
+        }
+    }
+}
+
 fn handle_lrange(
     args: &[String],
     list_store: &ListStore,
