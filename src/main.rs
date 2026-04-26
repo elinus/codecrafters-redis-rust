@@ -129,6 +129,7 @@ fn handle_command(
         "rpush" => handle_rpush(args, list_store, writer)?,
         "lpush" => handle_lpush(args, list_store, writer)?,
         "lrange" => handle_lrange(args, list_store, writer)?,
+        "llen" => handle_llen(args, list_store, writer)?,
         _ => writer.write_all(b"-ERR unknown command\r\n")?,
     }
 
@@ -261,6 +262,27 @@ fn handle_lrange(
     for elem in slice {
         write!(writer, "${}\r\n{}\r\n", elem.len(), elem)?;
     }
+
+    Ok(())
+}
+
+fn handle_llen(
+    args: &[String],
+    list_store: &ListStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if args.len() < 4 {
+        return writer.write_all(b"-ERR wrong number of arguments for 'lrange'\r\n");
+    }
+
+    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let store = list_store.lock().unwrap();
+
+    let queue = match store.get(&key) {
+        Some(dq) => dq,
+        None => return writer.write_all(b"*0\r\n"),
+    };
+    write!(writer, "*{}\r\n", queue.len())?;
 
     Ok(())
 }
