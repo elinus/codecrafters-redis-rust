@@ -235,6 +235,7 @@ fn handle_lpop(
         let queue = store.entry(key).or_insert_with(VecDeque::new);
 
         let mut counter = 0;
+        write!(writer, "*{}\r\n", to_remove)?;
         while !queue.is_empty() && counter < to_remove {
             if let Some(value) = queue.pop_front() {
                 write!(writer, "${}\r\n{}\r\n", value.len(), value)?;
