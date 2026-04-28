@@ -42,12 +42,48 @@ pub fn handle_rpush(
         }
     }
 
-    let len = {
+    let mut logical_len = {
         let lists = list_store.lists.lock().unwrap();
-        lists.get(&key).map(|q| q.len()).unwrap_or(0)
+
+        lists.get(&key)
+            .map(|q| q.len())
+            .unwrap_or(0)
     };
 
-    write!(writer, ":{}\r\n", len)
+    for value in values {
+
+        if let Some(waiter) = {
+            let mut waiters = list_store.waiters.lock().unwrap();
+
+            waiters
+                .get_mut(&key)
+                .and_then(|q| q.pop_front())
+        } {
+
+            // deliver directly
+            let mut ready = waiter.ready.lock().unwrap();
+            *ready = Some(value.clone());
+
+            waiter.cv.notify_one();
+
+            // count as pushed
+            logical_len += 1;
+
+        } else {
+
+            let mut lists = list_store.lists.lock().unwrap();
+
+            let queue = lists
+                .entry(key.clone())
+                .or_insert_with(VecDeque::new);
+
+            queue.push_back(value.clone());
+
+            logical_len = queue.len();
+        }
+    }
+
+    write!(writer, ":{}\r\n", logical_len)
 }
 
 pub fn handle_lpush(

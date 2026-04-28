@@ -6,14 +6,12 @@ mod thread_pool;
 
 use thread_pool::pool::ThreadPool;
 
-use crate::store::list::ListStore;
-use std::collections::VecDeque;
 use std::{
     collections::HashMap,
     net::TcpListener,
     sync::{Arc, Mutex},
 };
-use store::{kv::Store, list::SharedListStore};
+use store::{kv::Store, list::{ListStore, SharedListStore}};
 
 const ADDR: &str = "127.0.0.1:6379";
 const THREAD_COUNT: usize = 4;
