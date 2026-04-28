@@ -206,8 +206,7 @@ pub fn handle_blpop(
     }
 
     let key = args[1].to_lowercase();
-
-    let timeout: u64 = args[2].parse().unwrap_or(0);
+    let timeout_secs: f64 = args[2].parse().unwrap_or(0.0);
 
     // Fast path: list has data
     {
@@ -237,21 +236,34 @@ pub fn handle_blpop(
 
     let mut delivered = waiter.ready.lock().unwrap();
 
-    if timeout == 0 {
+    if timeout_secs == 0.0 {
         while delivered.is_none() {
             delivered = waiter.condvar.wait(delivered).unwrap();
         }
     } else {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+        let dur = std::time::Duration::from_secs_f64(timeout_secs);
+        let deadline = std::time::Instant::now() + dur;
+
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
+                // cleanup (bug #2 from earlier)
+                if let Ok(mut waiters) = list_store.waiters.lock() {
+                    if let Some(q) = waiters.get_mut(&key) {
+                        q.retain(|w| !Arc::ptr_eq(w, &waiter));
+                    }
+                }
                 return write_null(writer);
             }
             let (g, result) = waiter.condvar.wait_timeout(delivered, remaining).unwrap();
             delivered = g;
             if delivered.is_some() { break; }
             if result.timed_out() {
+                if let Ok(mut waiters) = list_store.waiters.lock() {
+                    if let Some(q) = waiters.get_mut(&key) {
+                        q.retain(|w| !Arc::ptr_eq(w, &waiter));
+                    }
+                }
                 return write_null(writer);
             }
         }
