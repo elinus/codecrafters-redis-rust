@@ -5,7 +5,7 @@ use std::{
 
 pub struct Waiter {
     pub ready: Mutex<Option<String>>,
-    pub cv: Condvar,
+    pub condvar: Condvar,
 }
 
 pub struct ListStore {

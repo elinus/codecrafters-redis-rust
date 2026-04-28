@@ -24,24 +24,6 @@ pub fn handle_rpush(
     let key = args[1].to_lowercase();
     let values = &args[2..];
 
-    for value in values {
-        // Is someone blocked waiting?
-        if let Some(waiter) = {
-            let mut waiters = list_store.waiters.lock().unwrap();
-            waiters.get_mut(&key).and_then(|q| q.pop_front())
-        } {
-            // Hand value directly to oldest waiter
-            let mut ready = waiter.ready.lock().unwrap();
-            *ready = Some(value.clone());
-            waiter.cv.notify_one();
-        } else {
-            // Nobody waiting; push normally
-            let mut lists = list_store.lists.lock().unwrap();
-            let queue = lists.entry(key.clone()).or_insert_with(VecDeque::new);
-            queue.push_back(value.clone());
-        }
-    }
-
     let mut logical_len = {
         let lists = list_store.lists.lock().unwrap();
 
@@ -64,7 +46,7 @@ pub fn handle_rpush(
             let mut ready = waiter.ready.lock().unwrap();
             *ready = Some(value.clone());
 
-            waiter.cv.notify_one();
+            waiter.condvar.notify_one();
 
             // count as pushed
             logical_len += 1;
@@ -108,7 +90,7 @@ pub fn handle_lpush(
             // Hand value directly to oldest waiter
             let mut ready = waiter.ready.lock().unwrap();
             *ready = Some(value.clone());
-            waiter.cv.notify_one();
+            waiter.condvar.notify_one();
         } else {
             // Nobody waiting; push normally
             let mut lists = list_store.lists.lock().unwrap();
@@ -140,15 +122,16 @@ pub fn handle_lpop(
     if args.len() > 2 {
         let to_remove = args[2].parse().unwrap_or(0);
         let mut store = list_store.lists.lock().unwrap();
-        let queue = store.entry(key).or_insert_with(VecDeque::new);
 
-        let popped: Vec<String> =
-            (0..to_remove).filter_map(|_| queue.pop_front()).collect();
+        let popped = if let Some(queue) = store.get_mut(&key) {
+            (0..to_remove).filter_map(|_| queue.pop_front()).collect()
+        } else {
+            vec![]
+        };
         write_array(writer, &popped)
     } else {
         let mut store = list_store.lists.lock().unwrap();
-        let queue = store.entry(key).or_insert_with(VecDeque::new);
-        match queue.pop_front() {
+        match store.get_mut(&key).and_then(|q| q.pop_front()) {
             Some(value) => write_bulk(writer, &value),
             None => write_null(writer),
         }
@@ -240,7 +223,7 @@ pub fn handle_blpop(
     // Need to block
     let waiter = Arc::new(Waiter {
         ready: Mutex::new(None),
-        cv: Condvar::new(),
+        condvar: Condvar::new(),
     });
 
     {
@@ -256,16 +239,21 @@ pub fn handle_blpop(
 
     if timeout == 0 {
         while delivered.is_none() {
-            delivered = waiter.cv.wait(delivered).unwrap();
+            delivered = waiter.condvar.wait(delivered).unwrap();
         }
     } else {
-        let dur = std::time::Duration::from_secs(timeout);
-        let (g, result) = waiter.cv.wait_timeout(delivered, dur).unwrap();
-
-        delivered = g;
-
-        if result.timed_out() && delivered.is_none() {
-            return write_null(writer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return write_null(writer);
+            }
+            let (g, result) = waiter.condvar.wait_timeout(delivered, remaining).unwrap();
+            delivered = g;
+            if delivered.is_some() { break; }
+            if result.timed_out() {
+                return write_null(writer);
+            }
         }
     }
 
