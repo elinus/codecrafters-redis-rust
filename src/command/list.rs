@@ -33,28 +33,28 @@ fn remove_waiter(
 //
 // The `push` closure captures the directional difference:
 //   RPUSH passes `push_back`, LPUSH passes `push_front`.
+// Returns true if delivered directly to a waiter, false if pushed to list.
 fn deliver_or_push<F>(
     list_store: &SharedListStore,
     key: &str,
     value: &str,
     push: F,
-) where
+) -> bool
+where
     F: FnOnce(&mut VecDeque<String>, String),
 {
-    // Hold the waiters lock while checking so no blpop can sneak in between
-    // the check and the push and end up blocking on a non-empty list.
     let mut waiters = list_store.waiters.lock().unwrap();
     if let Some(waiter) = waiters.get_mut(key).and_then(|q| q.pop_front()) {
         let mut ready = waiter.ready.lock().unwrap();
         *ready = Some(value.to_owned());
         waiter.condvar.notify_one();
+        true
     } else {
-        // Drop waiters lock before acquiring lists lock — taking both in the
-        // same scope would risk deadlock with blpop, which locks lists first.
         drop(waiters);
         let mut lists = list_store.lists.lock().unwrap();
         let queue = lists.entry(key.to_owned()).or_insert_with(VecDeque::new);
         push(queue, value.to_owned());
+        false
     }
 }
 
