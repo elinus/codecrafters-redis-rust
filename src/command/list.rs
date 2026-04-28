@@ -13,7 +13,11 @@ use std::{
 
 // Removes a waiter from the map after a timeout. An rpush racing with the
 // timeout could have already consumed and removed it, so this is best-effort.
-fn remove_waiter(list_store: &SharedListStore, key: &str, waiter: &Arc<Waiter>) {
+fn remove_waiter(
+    list_store: &SharedListStore,
+    key: &str,
+    waiter: &Arc<Waiter>,
+) {
     let _lists = list_store.lists.lock().unwrap(); // maintain lock order
     if let Ok(mut waiters) = list_store.waiters.lock() {
         if let Some(q) = waiters.get_mut(key) {
@@ -40,19 +44,30 @@ fn deliver_or_push<F>(
 where
     F: FnOnce(&mut VecDeque<String>, String),
 {
-    // Hold BOTH locks simultaneously to prevent any BLPOP from slipping
-    // between the waiter check and the list write.
+    // Always lock in same order:
+    // lists -> waiters
+    //
+    // Prevents deadlock and prevents race where
+    // BLPOP could register after waiter check but
+    // before list push.
     let mut lists = list_store.lists.lock().unwrap();
     let mut waiters = list_store.waiters.lock().unwrap();
 
+    // Oldest blocked client wins (FIFO)
     if let Some(waiter) = waiters.get_mut(key).and_then(|q| q.pop_front()) {
         let mut ready = waiter.ready.lock().unwrap();
+
         *ready = Some(value.to_owned());
+
+        // Wake exactly one client.
         waiter.condvar.notify_one();
+
         true
     } else {
         let queue = lists.entry(key.to_owned()).or_insert_with(VecDeque::new);
+
         push(queue, value.to_owned());
+
         false
     }
 }
@@ -68,38 +83,28 @@ pub fn handle_rpush(
     }
 
     let key = args[1].to_lowercase();
-    let values = &args[2..];
 
-    for value in values {
-        deliver_or_push(list_store, &key, value, |q, v| q.push_back(v));
-    }
+    // Redis returns "logical length":
+    // values handed directly to blocked BLPOP
+    // still count as pushed.
+    let mut logical_len = {
+        let lists = list_store.lists.lock().unwrap();
 
-    // Re-read the list length after all pushes. Some values may have been
-    // delivered directly to waiters so the list length alone would be wrong
-    // if we tried to track it incrementally across the loop.
-    let mut len = list_store
-        .lists
-        .lock()
-        .unwrap()
-        .get(&key)
-        .map(|q| q.len())
-        .unwrap_or(0);
+        lists.get(&key).map(|q| q.len()).unwrap_or(0)
+    };
 
-    for value in values {
+    for value in &args[2..] {
         if deliver_or_push(list_store, &key, value, |q, v| q.push_back(v)) {
-            len += 1; // delivered to waiter; list didn't grow but logical length did
+            // Delivered directly to waiter.
+            // List length unchanged, but logical push count grows.
+            logical_len += 1;
         } else {
-            len = list_store
-                .lists
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|q| q.len())
-                .unwrap_or(0);
+            // Actual queue grew.
+            logical_len += 1;
         }
     }
 
-    write!(writer, ":{}\r\n", len)
+    write!(writer, ":{}\r\n", logical_len)
 }
 
 pub fn handle_lpush(
@@ -113,35 +118,22 @@ pub fn handle_lpush(
     }
 
     let key = args[1].to_lowercase();
-    let values = &args[2..];
 
-    for value in values {
-        deliver_or_push(list_store, &key, value, |q, v| q.push_front(v));
-    }
+    let mut logical_len = {
+        let lists = list_store.lists.lock().unwrap();
 
-    let mut len = list_store
-        .lists
-        .lock()
-        .unwrap()
-        .get(&key)
-        .map(|q| q.len())
-        .unwrap_or(0);
+        lists.get(&key).map(|q| q.len()).unwrap_or(0)
+    };
 
-    for value in values {
-        if deliver_or_push(list_store, &key, value, |q, v| q.push_back(v)) {
-            len += 1; // delivered to waiter; list didn't grow but logical length did
+    for value in &args[2..] {
+        if deliver_or_push(list_store, &key, value, |q, v| q.push_front(v)) {
+            logical_len += 1;
         } else {
-            len = list_store
-                .lists
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|q| q.len())
-                .unwrap_or(0);
+            logical_len += 1;
         }
     }
 
-    write!(writer, ":{}\r\n", len)
+    write!(writer, ":{}\r\n", logical_len)
 }
 
 pub fn handle_lpop(
