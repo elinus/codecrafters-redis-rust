@@ -1,13 +1,5 @@
-use crate::worker::Worker;
-use std::{
-    fs,
-    io::{BufReader, prelude::*},
-    net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex, mpsc},
-    thread,
-};
-
-pub type Job = Box<dyn FnOnce() + Send + 'static>;
+use crate::thread_pool::{job::Job, worker::Worker};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub struct ThreadPool {
     workers: Vec<Worker>,
@@ -46,7 +38,7 @@ impl Drop for ThreadPool {
         drop(self.sender.take());
 
         for worker in self.workers.drain(..) {
-            // println!("Shutting down worker {}", worker.id);
+            println!("Shutting down worker {}", worker.id);
             worker.thread.join().unwrap();
         }
     }

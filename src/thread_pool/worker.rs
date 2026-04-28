@@ -1,8 +1,5 @@
-use crate::thread_pool::Job;
+use crate::thread_pool::job::Job;
 use std::{
-    fs,
-    io::{BufReader, prelude::*},
-    net::{TcpListener, TcpStream},
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -20,11 +17,9 @@ impl Worker {
 
                 match message {
                     Ok(job) => {
-                        // println!("Worker {id} got a job; executing.");
                         job();
                     }
                     Err(_) => {
-                        // println!("Worker {id} disconnected; shutting down.");
                         break;
                     }
                 }
