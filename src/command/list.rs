@@ -253,7 +253,7 @@ pub fn handle_blpop(
                         q.retain(|w| !Arc::ptr_eq(w, &waiter));
                     }
                 }
-                return write_null(writer);
+                return writer.write_all(b"*-1\r\n");
             }
             let (g, result) = waiter.condvar.wait_timeout(delivered, remaining).unwrap();
             delivered = g;
@@ -264,7 +264,7 @@ pub fn handle_blpop(
                         q.retain(|w| !Arc::ptr_eq(w, &waiter));
                     }
                 }
-                return write_null(writer);
+                return writer.write_all(b"*-1\r\n");
             }
         }
     }
