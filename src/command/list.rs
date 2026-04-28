@@ -13,11 +13,8 @@ use std::{
 
 // Removes a waiter from the map after a timeout. An rpush racing with the
 // timeout could have already consumed and removed it, so this is best-effort.
-fn remove_waiter(
-    list_store: &SharedListStore,
-    key: &str,
-    waiter: &Arc<Waiter>,
-) {
+fn remove_waiter(list_store: &SharedListStore, key: &str, waiter: &Arc<Waiter>) {
+    let _lists = list_store.lists.lock().unwrap(); // maintain lock order
     if let Ok(mut waiters) = list_store.waiters.lock() {
         if let Some(q) = waiters.get_mut(key) {
             q.retain(|w| !Arc::ptr_eq(w, waiter));
@@ -43,15 +40,17 @@ fn deliver_or_push<F>(
 where
     F: FnOnce(&mut VecDeque<String>, String),
 {
+    // Hold BOTH locks simultaneously to prevent any BLPOP from slipping
+    // between the waiter check and the list write.
+    let mut lists = list_store.lists.lock().unwrap();
     let mut waiters = list_store.waiters.lock().unwrap();
+
     if let Some(waiter) = waiters.get_mut(key).and_then(|q| q.pop_front()) {
         let mut ready = waiter.ready.lock().unwrap();
         *ready = Some(value.to_owned());
         waiter.condvar.notify_one();
         true
     } else {
-        drop(waiters);
-        let mut lists = list_store.lists.lock().unwrap();
         let queue = lists.entry(key.to_owned()).or_insert_with(VecDeque::new);
         push(queue, value.to_owned());
         false
