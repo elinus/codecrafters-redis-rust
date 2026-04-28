@@ -78,13 +78,27 @@ pub fn handle_rpush(
     // Re-read the list length after all pushes. Some values may have been
     // delivered directly to waiters so the list length alone would be wrong
     // if we tried to track it incrementally across the loop.
-    let len = list_store
+    let mut len = list_store
         .lists
         .lock()
         .unwrap()
         .get(&key)
         .map(|q| q.len())
         .unwrap_or(0);
+
+    for value in values {
+        if deliver_or_push(list_store, &key, value, |q, v| q.push_back(v)) {
+            len += 1; // delivered to waiter; list didn't grow but logical length did
+        } else {
+            len = list_store
+                .lists
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|q| q.len())
+                .unwrap_or(0);
+        }
+    }
 
     write!(writer, ":{}\r\n", len)
 }
@@ -106,13 +120,27 @@ pub fn handle_lpush(
         deliver_or_push(list_store, &key, value, |q, v| q.push_front(v));
     }
 
-    let len = list_store
+    let mut len = list_store
         .lists
         .lock()
         .unwrap()
         .get(&key)
         .map(|q| q.len())
         .unwrap_or(0);
+
+    for value in values {
+        if deliver_or_push(list_store, &key, value, |q, v| q.push_back(v)) {
+            len += 1; // delivered to waiter; list didn't grow but logical length did
+        } else {
+            len = list_store
+                .lists
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|q| q.len())
+                .unwrap_or(0);
+        }
+    }
 
     write!(writer, ":{}\r\n", len)
 }
