@@ -11,7 +11,10 @@ use std::{
     net::TcpListener,
     sync::{Arc, Mutex},
 };
-use store::{kv::Store, list::{ListStore, SharedListStore}};
+use store::{
+    kv::Store,
+    list::{ListStore, SharedListStore},
+};
 
 const ADDR: &str = "127.0.0.1:6379";
 const THREAD_COUNT: usize = 4;

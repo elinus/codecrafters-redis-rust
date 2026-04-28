@@ -11,6 +11,53 @@ use std::{
     sync::{Arc, Condvar, Mutex},
 };
 
+// Removes a waiter from the map after a timeout. An rpush racing with the
+// timeout could have already consumed and removed it, so this is best-effort.
+fn remove_waiter(
+    list_store: &SharedListStore,
+    key: &str,
+    waiter: &Arc<Waiter>,
+) {
+    if let Ok(mut waiters) = list_store.waiters.lock() {
+        if let Some(q) = waiters.get_mut(key) {
+            q.retain(|w| !Arc::ptr_eq(w, waiter));
+        }
+    }
+}
+
+// Shared push logic for RPUSH and LPUSH.
+//
+// If a client is blocked on BLPOP for this key, hand the value directly to
+// the oldest waiter instead of touching the list — this avoids a push/pop
+// round-trip and preserves FIFO waiter ordering.
+//
+// The `push` closure captures the directional difference:
+//   RPUSH passes `push_back`, LPUSH passes `push_front`.
+fn deliver_or_push<F>(
+    list_store: &SharedListStore,
+    key: &str,
+    value: &str,
+    push: F,
+) where
+    F: FnOnce(&mut VecDeque<String>, String),
+{
+    // Hold the waiters lock while checking so no blpop can sneak in between
+    // the check and the push and end up blocking on a non-empty list.
+    let mut waiters = list_store.waiters.lock().unwrap();
+    if let Some(waiter) = waiters.get_mut(key).and_then(|q| q.pop_front()) {
+        let mut ready = waiter.ready.lock().unwrap();
+        *ready = Some(value.to_owned());
+        waiter.condvar.notify_one();
+    } else {
+        // Drop waiters lock before acquiring lists lock — taking both in the
+        // same scope would risk deadlock with blpop, which locks lists first.
+        drop(waiters);
+        let mut lists = list_store.lists.lock().unwrap();
+        let queue = lists.entry(key.to_owned()).or_insert_with(VecDeque::new);
+        push(queue, value.to_owned());
+    }
+}
+
 pub fn handle_rpush(
     args: &[String],
     list_store: &SharedListStore,
@@ -24,48 +71,22 @@ pub fn handle_rpush(
     let key = args[1].to_lowercase();
     let values = &args[2..];
 
-    let mut logical_len = {
-        let lists = list_store.lists.lock().unwrap();
-
-        lists.get(&key)
-            .map(|q| q.len())
-            .unwrap_or(0)
-    };
-
     for value in values {
-
-        if let Some(waiter) = {
-            let mut waiters = list_store.waiters.lock().unwrap();
-
-            waiters
-                .get_mut(&key)
-                .and_then(|q| q.pop_front())
-        } {
-
-            // deliver directly
-            let mut ready = waiter.ready.lock().unwrap();
-            *ready = Some(value.clone());
-
-            waiter.condvar.notify_one();
-
-            // count as pushed
-            logical_len += 1;
-
-        } else {
-
-            let mut lists = list_store.lists.lock().unwrap();
-
-            let queue = lists
-                .entry(key.clone())
-                .or_insert_with(VecDeque::new);
-
-            queue.push_back(value.clone());
-
-            logical_len = queue.len();
-        }
+        deliver_or_push(list_store, &key, value, |q, v| q.push_back(v));
     }
 
-    write!(writer, ":{}\r\n", logical_len)
+    // Re-read the list length after all pushes. Some values may have been
+    // delivered directly to waiters so the list length alone would be wrong
+    // if we tried to track it incrementally across the loop.
+    let len = list_store
+        .lists
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|q| q.len())
+        .unwrap_or(0);
+
+    write!(writer, ":{}\r\n", len)
 }
 
 pub fn handle_lpush(
@@ -78,31 +99,20 @@ pub fn handle_lpush(
             .write_all(b"-ERR wrong number of arguments for 'lpush'\r\n");
     }
 
-    let key = args[1].to_lowercase(); // keys are case-insensitive
-    let values = &args[2..]; // one or more values, preserve case
+    let key = args[1].to_lowercase();
+    let values = &args[2..];
 
     for value in values {
-        // Is someone blocked waiting?
-        if let Some(waiter) = {
-            let mut waiters = list_store.waiters.lock().unwrap();
-            waiters.get_mut(&key).and_then(|q| q.pop_front())
-        } {
-            // Hand value directly to oldest waiter
-            let mut ready = waiter.ready.lock().unwrap();
-            *ready = Some(value.clone());
-            waiter.condvar.notify_one();
-        } else {
-            // Nobody waiting; push normally
-            let mut lists = list_store.lists.lock().unwrap();
-            let queue = lists.entry(key.clone()).or_insert_with(VecDeque::new);
-            queue.push_front(value.clone());
-        }
+        deliver_or_push(list_store, &key, value, |q, v| q.push_front(v));
     }
 
-    let len = {
-        let lists = list_store.lists.lock().unwrap();
-        lists.get(&key).map(|q| q.len()).unwrap_or(0)
-    };
+    let len = list_store
+        .lists
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|q| q.len())
+        .unwrap_or(0);
 
     write!(writer, ":{}\r\n", len)
 }
@@ -117,20 +127,20 @@ pub fn handle_lpop(
             .write_all(b"-ERR wrong number of arguments for 'lpop'\r\n");
     }
 
-    let key = args[1].to_lowercase(); // keys are case-insensitive
+    let key = args[1].to_lowercase();
+    let mut store = list_store.lists.lock().unwrap();
 
     if args.len() > 2 {
-        let to_remove = args[2].parse().unwrap_or(0);
-        let mut store = list_store.lists.lock().unwrap();
-
-        let popped = if let Some(queue) = store.get_mut(&key) {
-            (0..to_remove).filter_map(|_| queue.pop_front()).collect()
-        } else {
-            vec![]
+        // COUNT variant: LPOP key count — returns an array of up to `count`
+        // elements, or an empty array if the key does not exist.
+        let count: usize = args[2].parse().unwrap_or(0);
+        let popped = match store.get_mut(&key) {
+            Some(q) => (0..count).filter_map(|_| q.pop_front()).collect(),
+            None => vec![],
         };
         write_array(writer, &popped)
     } else {
-        let mut store = list_store.lists.lock().unwrap();
+        // Scalar variant: LPOP key — returns a bulk string or null.
         match store.get_mut(&key).and_then(|q| q.pop_front()) {
             Some(value) => write_bulk(writer, &value),
             None => write_null(writer),
@@ -149,20 +159,22 @@ pub fn handle_lrange(
     }
 
     let key = args[1].to_lowercase();
-
-    // Parse as i64 so negative indices are preserved
+    // Parse as i64 to preserve negative indices before normalization.
     let start_raw: i64 = args[2].parse().unwrap_or(0);
     let end_raw: i64 = args[3].parse().unwrap_or(-1);
 
     let mut store = list_store.lists.lock().unwrap();
 
+    // make_contiguous collapses the internal ring-buffer into a single slice
+    // so we can index into it without copying.
     let queue = match store.get_mut(&key) {
         Some(dq) => dq.make_contiguous(),
         None => return write_empty_array(writer),
     };
 
     let len = queue.len() as i64;
-
+    // normalize_index maps negative indices (e.g. -1 → last element) into
+    // the [0, len) range, clamping out-of-bounds values.
     let start = normalize_index(start_raw, len, false);
     let end = normalize_index(end_raw, len, true);
 
@@ -170,9 +182,7 @@ pub fn handle_lrange(
         return write_empty_array(writer);
     }
 
-    let slice = &queue[start as usize..=end as usize].to_vec();
-
-    write_array(writer, &slice)
+    write_array(writer, &queue[start as usize..=end as usize])
 }
 
 pub fn handle_llen(
@@ -187,12 +197,8 @@ pub fn handle_llen(
 
     let key = args[1].to_lowercase();
     let store = list_store.lists.lock().unwrap();
-
-    let queue = match store.get(&key) {
-        Some(dq) => dq,
-        None => return writer.write_all(b":0\r\n"),
-    };
-    write!(writer, ":{}\r\n", queue.len())
+    let len = store.get(&key).map(|q| q.len()).unwrap_or(0);
+    write!(writer, ":{}\r\n", len)
 }
 
 pub fn handle_blpop(
@@ -206,69 +212,71 @@ pub fn handle_blpop(
     }
 
     let key = args[1].to_lowercase();
+    // Redis allows fractional seconds (e.g. 0.3). Parsing as u64 would
+    // silently truncate "0.3" to 0, causing an infinite block.
     let timeout_secs: f64 = args[2].parse().unwrap_or(0.0);
 
-    // Fast path: list has data
+    // Fast path: if data is already present, pop and return immediately
+    // without registering a waiter at all.
     {
         let mut lists = list_store.lists.lock().unwrap();
-
-        if let Some(queue) = lists.get_mut(&key) {
-            if let Some(value) = queue.pop_front() {
-                return write_array(writer, &vec![key.clone(), value]);
-            }
+        if let Some(value) = lists.get_mut(&key).and_then(|q| q.pop_front()) {
+            return write_array(writer, &[key, value]);
         }
     }
 
-    // Need to block
+    // Slow path: register this thread as a waiter. An incoming rpush/lpush
+    // will find this waiter and deliver the value directly without touching
+    // the list, then signal the condvar.
     let waiter = Arc::new(Waiter {
         ready: Mutex::new(None),
         condvar: Condvar::new(),
     });
 
-    {
-        let mut waiters = list_store.waiters.lock().unwrap();
+    list_store
+        .waiters
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_insert_with(VecDeque::new)
+        .push_back(waiter.clone());
 
-        waiters
-            .entry(key.clone())
-            .or_insert_with(VecDeque::new)
-            .push_back(waiter.clone());
-    }
-
+    // Lock ready before blocking. If a push arrives between registering the
+    // waiter above and calling wait below, the value will already be in
+    // ready and wait returns immediately.
     let mut delivered = waiter.ready.lock().unwrap();
 
     if timeout_secs == 0.0 {
+        // timeout == 0 means block indefinitely; loop handles spurious wakeups.
         while delivered.is_none() {
             delivered = waiter.condvar.wait(delivered).unwrap();
         }
     } else {
-        let dur = std::time::Duration::from_secs_f64(timeout_secs);
-        let deadline = std::time::Instant::now() + dur;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs_f64(timeout_secs);
 
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining =
+                deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                // cleanup (bug #2 from earlier)
-                if let Ok(mut waiters) = list_store.waiters.lock() {
-                    if let Some(q) = waiters.get_mut(&key) {
-                        q.retain(|w| !Arc::ptr_eq(w, &waiter));
-                    }
-                }
+                // Deadline passed before the loop could call wait_timeout.
+                remove_waiter(list_store, &key, &waiter);
                 return writer.write_all(b"*-1\r\n");
             }
-            let (g, result) = waiter.condvar.wait_timeout(delivered, remaining).unwrap();
+            let (g, timed_out) =
+                waiter.condvar.wait_timeout(delivered, remaining).unwrap();
             delivered = g;
-            if delivered.is_some() { break; }
-            if result.timed_out() {
-                if let Ok(mut waiters) = list_store.waiters.lock() {
-                    if let Some(q) = waiters.get_mut(&key) {
-                        q.retain(|w| !Arc::ptr_eq(w, &waiter));
-                    }
-                }
+            if delivered.is_some() {
+                break;
+            }
+            if timed_out.timed_out() {
+                remove_waiter(list_store, &key, &waiter);
                 return writer.write_all(b"*-1\r\n");
             }
+            // Spurious wakeup: neither a value nor a real timeout — loop again.
         }
     }
 
     let value = delivered.take().unwrap();
-    write_array(writer, &vec![key, value])
+    write_array(writer, &[key, value])
 }
